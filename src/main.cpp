@@ -11,15 +11,18 @@
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <sstream>
+#include <array>
+#include <shlobj.h>
 namespace fs = std::filesystem;
 extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(HWND, UINT, WPARAM, LPARAM);
 
-static Engine E; static HWND W; static bool shown=true, quit=false, gDlc=false, gPack=false, gFilter=true;
+static Engine E; static HWND W; static bool shown=true, quit=false;
 static const int WW=1010, WH=770;
 static std::string toast; static DWORD toastAt; static bool toastBad;
 static void say(const std::string& s, bool bad=false) { toast=s; toastBad=bad; toastAt=GetTickCount(); }
+#include "keys.h"
 
-static void toggleShow();
 static LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l) {
   if ((m==WM_SYSKEYDOWN||m==WM_SYSKEYUP) && w==VK_F10) return 0;   // F10 is one of our hotkeys
   if (ImGui_ImplWin32_WndProcHandler(h,m,w,l)) return 1;
@@ -33,16 +36,24 @@ static HWND gameWindow() {
     if (id==d->pid && IsWindowVisible(h)) { d->w=h; return FALSE; } return TRUE; }, (LPARAM)&d);
   return d.w;
 }
+static bool rushOn();
+static int winW=WW, winH=WH; static POINT home{-1,-1}; static bool hud=false;
 // Keeps the whole menu on the monitor it's mostly on (or the one the game uses).
 static void onScreen() {
   RECT r; GetWindowRect(W,&r); MONITORINFO mi{}; mi.cbSize=sizeof mi; GetMonitorInfoW(MonitorFromWindow(W,MONITOR_DEFAULTTONEAREST),&mi); auto& a=mi.rcMonitor;
   int x=std::max((int)a.left,std::min((int)r.left,(int)a.right-WW)), y=std::max((int)a.top,std::min((int)r.top,(int)a.bottom-WH));
   SetWindowPos(W,HWND_TOPMOST,x,y,0,0,SWP_NOSIZE|SWP_NOACTIVATE);
 }
+// During a boss rush the hidden menu becomes a small timer above the game. It never takes the keyboard.
+static void setHud(bool on) {
+  if (on==hud) return; hud=on;
+  if (on) { MONITORINFO mi{}; mi.cbSize=sizeof mi; HWND g=gameWindow(); GetMonitorInfoW(MonitorFromWindow(g?g:W,MONITOR_DEFAULTTONEAREST),&mi); winW=430; winH=66; SetWindowPos(W,HWND_TOPMOST,(mi.rcMonitor.left+mi.rcMonitor.right-winW)/2,mi.rcMonitor.top+14,winW,winH,SWP_NOACTIVATE|SWP_SHOWWINDOW); }
+  else { winW=WW; winH=WH; SetWindowPos(W,HWND_TOPMOST,home.x,home.y,WW,WH,SWP_NOACTIVATE|(shown?0:SWP_HIDEWINDOW)); }
+}
 static void toggleShow() {
-  shown=!shown; ShowWindow(W, shown?SW_SHOW:SW_HIDE);
-  if (shown) { onScreen(); SetForegroundWindow(W); }
-  else if (HWND g=gameWindow()) SetForegroundWindow(g);
+  asking=nullptr; shown=!shown;
+  if (shown) { setHud(false); ShowWindow(W,SW_SHOW); onScreen(); SetForegroundWindow(W); }
+  else { RECT r; GetWindowRect(W,&r); home={r.left,r.top}; ShowWindow(W,SW_HIDE); if (rushOn()) setHud(true); if (HWND g=gameWindow()) SetForegroundWindow(g); }
 }
 
 // ---- saves and launching ----
@@ -63,6 +74,7 @@ static bool backup() {
   fs::path dst=fs::path(a)/L"EldenRing_Backups"/nm; fs::create_directories(dst,ec); if (ec) return false;
   int n=0; return copyTree(src,dst,n) && n>0;
 }
+#include "saves.h"
 static std::wstring findGame() {
   wchar_t p[MAX_PATH]; DWORD n=sizeof p; std::error_code ec;
   if (RegGetValueW(HKEY_CURRENT_USER,L"Software\\Valve\\Steam",L"SteamPath",RRF_RT_REG_SZ,nullptr,p,&n)) return L"";
@@ -100,19 +112,16 @@ static void hotkeys() {
   if (E.dropsFailed) { E.dropsFailed=false; say("Couldn't read the drop table, so nothing was changed",true); }
   if (E.runesKept) { E.runesKept=false; say("You died, but your runes stayed with you"); }
   if (E.rescued) { say(E.rescued==1?"Long drop, so you're back where you took off.":"No safe ground there. Walk through walls is back on: fly up now.",true); E.rescued=0; if (!shown) MessageBeep(MB_ICONWARNING); }
-  static bool was[256]; auto hit=[&](int k){ bool d=GetAsyncKeyState(k)&0x8000, r=d&&!was[k]; was[k]=d; return r; };
+  padDown=padNow(); if (asking && shown) { pumpAsking(); return; }
   DWORD id=0; GetWindowThreadProcessId(GetForegroundWindow(),&id);
-  bool ours = id==GetCurrentProcessId() || (E.pid && id==E.pid);
-  bool ins=hit(VK_INSERT), k[11]; for (int i=0;i<11;i++) k[i]=hit(VK_F1+i);
-  if (ins && !shown && E.state==NoGame) { toggleShow(); return; }   // never leave the menu stranded
-  if (!ours || (GetAsyncKeyState(VK_MENU)&0x8000)) return;   // ignore Alt+F4 and other apps
-  if (ins) toggleShow();
-  if (k[0]) flip(E.c.god,"God mode");      if (k[1]) flip(E.c.stamina,"Infinite stamina");
-  if (k[2]) flip(E.c.fp,"Infinite FP");    if (k[3]) flip(E.c.oneShot,"One-hit kills");
-  if (k[4]) flip(E.c.speedOn,"Speed");     if (k[5]) flip(E.c.freeze,"Frozen enemies");
-  if (k[6]) doSave();                      if (k[7]) doLoad();
-  if (k[8]) doKill();  if (k[9]) doHeal();  if (k[10]) flip(E.c.noClip,"Walk through walls");
-  if (E.c.noClip||E.c.noGravity) { static DWORD t=0; DWORD now=GetTickCount(); float up=((GetAsyncKeyState(VK_PRIOR)&0x8000)?1.f:0.f)-((GetAsyncKeyState(VK_NEXT)&0x8000)?1.f:0.f); if (up!=0 && now-t>=15) { E.nudgeY(up*0.012f*std::min<DWORD>(now-t,50)); t=now; } else if (up==0) t=now; }
+  const bool mine=id==GetCurrentProcessId(), ours=mine || (E.pid && id==E.pid), typing=mine && shown && ImGui::GetIO().WantTextInput, alt=GetAsyncKeyState(VK_MENU)&0x8000;   // ignore Alt+F4 and other apps
+  Act* go=nullptr; int bits=0;
+  for (auto& a:kActs) { const bool d=isDown(a.key), fresh=d&&!a.was; a.was=d; if (!fresh) continue;
+    if (!strcmp(a.id,"menu") && !shown && E.state==NoGame) { toggleShow(); return; }   // never leave the menu stranded
+    if (!ours || alt || (typing && a.key<PAD && !(a.key>=VK_F1&&a.key<=VK_F24) && a.key!=VK_INSERT)) continue;
+    int n=1; if (a.key>=PAD) { n=0; for (int k=0;k<16;k++) n+=a.key>>k&1; } if (n>bits) { bits=n; go=&a; } }   // if two controller combos match, the longer one wins
+  if (go) { if (go->v) { if (!strcmp(go->id,"unseen") && !E.canHide()) say("Being invisible isn't available right now",true); else flip(*go->v,go->name); } else if (go->fn) go->fn(); }
+  if (E.c.noClip||E.c.noGravity) { static DWORD t=0; DWORD now=GetTickCount(); static const int U=(int)(&act("flyup")-kActs), D=(int)(&act("flydown")-kActs); float up=ours&&!typing?(isDown(kActs[U].key)?1.f:0.f)-(isDown(kActs[D].key)?1.f:0.f):0; if (up!=0 && now-t>=15) { E.nudgeY(up*0.012f*std::min<DWORD>(now-t,50)); t=now; } else if (up==0) t=now; }
 }
 
 // ---- widgets ----
@@ -120,19 +129,22 @@ static const ImVec4 GOLD(0.89f,0.73f,0.40f,1), DIM(0.62f,0.59f,0.53f,1), RED(0.9
 static ImFont *big, *title;
 static ImU32 gold(float a) { return ImGui::GetColorU32(ImVec4(GOLD.x,GOLD.y,GOLD.z,a)); }
 static void gem(ImDrawList* d, float x, float y, float r, ImU32 c, bool fill=true) { ImVec2 p[]={{x,y-r},{x+r,y},{x,y+r},{x-r,y}}; fill?d->AddConvexPolyFilled(p,4,c):d->AddPolyline(p,4,c,ImDrawFlags_Closed,1.2f); }
-static void toggle(const char* name, const char* desc, bool* v, const char* key=nullptr) {
-  ImGui::PushID(name); auto d=ImGui::GetWindowDrawList(); ImVec2 p=ImGui::GetCursorScreenPos(); float w=ImGui::GetContentRegionAvail().x, h=50;
-  if (ImGui::InvisibleButton("##t",ImVec2(w,h))) *v=!*v;
-  bool hv=ImGui::IsItemHovered()||ImGui::IsItemFocused();
+static void star(ImDrawList* d, float x, float y, float r, ImU32 c, bool fill) { ImVec2 p[10]; for (int i=0;i<10;i++) { float a=-1.5708f+i*.62832f, q=i%2?r*.45f:r; p[i]=ImVec2(x+cosf(a)*q,y+sinf(a)*q); } fill?d->AddConcavePolyFilled(p,10,c):d->AddPolyline(p,10,c,ImDrawFlags_Closed,1.1f); }
+static void toggle(const char* id) {
+  Act& A=act(id); bool* v=A.v; const bool off=v==&E.c.unseen && !E.canHide() && E.scanned(); const char* desc=off?"Locked: this copy of the game looks different":A.desc; ImGui::BeginDisabled(off);
+  ImGui::PushID(id); auto d=ImGui::GetWindowDrawList(); ImVec2 p=ImGui::GetCursorScreenPos(); float w=ImGui::GetContentRegionAvail().x, h=50; const float sx=p.x+w-84;
+  ImGui::SetNextItemAllowOverlap(); if (ImGui::InvisibleButton("##t",ImVec2(w,h))) *v=!*v;
+  bool hv=ImGui::IsItemHovered()||ImGui::IsItemFocused(); const ImVec2 next=ImGui::GetCursorScreenPos();
+  ImGui::SetCursorScreenPos(ImVec2(sx-12,p.y+12)); if (ImGui::InvisibleButton("##p",ImVec2(24,26))) { A.pin=!A.pin; saveSettings(); say(A.pin?"Added to Favorites":"Removed from Favorites"); } const bool sh=ImGui::IsItemHovered(); if (sh) ImGui::SetTooltip(A.pin?"Remove from Favorites":"Add to Favorites"); ImGui::SetCursorScreenPos(next); ImGui::Dummy(ImVec2(0,0)); ImGui::SetCursorScreenPos(next);
   d->AddRectFilledMultiColor(p,ImVec2(p.x+w,p.y+h),gold(*v?.17f:hv?.10f:.05f),gold(.01f),gold(.01f),gold(*v?.17f:hv?.10f:.05f));
   d->AddLine(ImVec2(p.x,p.y+h),ImVec2(p.x+w,p.y+h),gold(.13f)); if (*v) d->AddRectFilled(p,ImVec2(p.x+2,p.y+h),gold(1));
-  d->AddText(ImVec2(p.x+14,p.y+4),ImGui::GetColorU32(ImGuiCol_Text),name);
+  d->AddText(ImVec2(p.x+14,p.y+4),ImGui::GetColorU32(ImGuiCol_Text),A.name);
   d->AddText(ImVec2(p.x+14,p.y+25),ImGui::GetColorU32(DIM),desc);
-  float x=p.x+w-54, y=p.y+15;
-  if (key) { ImVec2 s=ImGui::CalcTextSize(key); d->AddText(ImVec2(x-16-s.x,p.y+17),ImGui::GetColorU32(DIM),key); }
+  float x=p.x+w-54, y=p.y+15; star(d,sx,p.y+26,8,A.pin?gold(1):gold(sh?.9f:hv?.55f:.28f),A.pin);
+  if (A.key) { std::string k=keyName(A.key); ImVec2 s=ImGui::CalcTextSize(k.c_str()); d->AddText(ImVec2(sx-20-s.x,p.y+5),ImGui::GetColorU32(DIM),k.c_str()); }
   d->AddRect(ImVec2(x,y+3),ImVec2(x+40,y+17),*v?gold(1):gold(.35f)); if (*v) d->AddRectFilled(ImVec2(x+2,y+5),ImVec2(x+38,y+15),gold(.35f));
   float kx=x+(*v?31:9); gem(d,kx,y+10,9,IM_COL32(16,14,11,255)); gem(d,kx,y+10,8,*v?gold(1):IM_COL32(140,132,116,255));
-  ImGui::PopID();
+  ImGui::PopID(); ImGui::EndDisabled();
 }
 static void head(const char* s) {
   ImGui::Dummy(ImVec2(0,5)); ImGui::PushFont(title); ImVec2 p=ImGui::GetCursorScreenPos(), z=ImGui::CalcTextSize(s); float w=ImGui::GetContentRegionAvail().x, y=p.y+z.y*.55f, x=p.x+z.x+14;
@@ -146,31 +158,23 @@ static void bar(const char* n, int v, int m, ImVec4 c) {
 
 static void note(const char* t) { ImGui::PushTextWrapPos(0); ImGui::TextColored(DIM,"%s",t); ImGui::PopTextWrapPos(); }
 
+static bool keyButton(const char* id, const char* n, float w) { std::string t=n; if (act(id).key) t+="  ("+keyName(act(id).key)+")"; return ImGui::Button((t+"###"+id).c_str(),ImVec2(std::max(w,ImGui::CalcTextSize(t.c_str()).x+24),34)); }
 static void tabPlayer() {
-  toggle("God mode","Hits do no damage and can't kill you",&E.c.god,"F1");
-  toggle("Can't die","You still take damage, but stop at 1 HP",&E.c.noDead);
-  toggle("Infinite stamina","Sprint, roll and swing forever",&E.c.stamina,"F2");
-  toggle("Infinite FP","Free spells and weapon skills",&E.c.fp,"F3");
-  toggle("Infinite items","Flasks, pots and consumables don't run out",&E.c.items);
-  toggle("Infinite arrows","Arrows and bolts don't run out",&E.c.arrows);
-  toggle("Immortal Torrent","Your horse can't die",&E.c.torrent);
-  toggle("Auto heal","Refills HP, FP and stamina when you drop below half health",&E.c.autoHeal);
-  bool arc=E.info.runeArc; ImGui::BeginDisabled(!E.info.loaded); toggle("Rune Arc effect","Turns on your equipped Great Rune",&arc); if (arc!=E.info.runeArc) E.setRuneArc(arc);
-  if (ImGui::Button("Heal now  (F10)",ImVec2(160,34))) doHeal(); ImGui::EndDisabled();
+  for (auto id:{"god","nodead","stamina","fp","items","arrows","torrent","autoheal"}) toggle(id);
+  bool arc=E.info.runeArc; ImGui::BeginDisabled(!E.info.loaded); ImGui::Dummy(ImVec2(0,4)); ImGui::Checkbox("Rune Arc effect (turns on your equipped Great Rune)",&arc); if (arc!=E.info.runeArc) E.setRuneArc(arc);
+  ImGui::SameLine(0,24); if (keyButton("heal","Heal now",160)) doHeal(); ImGui::EndDisabled();
 }
 static void tabCombat() {
-  toggle("One-hit kills","Everything you hit takes 9,999,999 damage",&E.c.oneShot,"F4");
-  toggle("Freeze enemies","Enemies stop thinking and just stand there",&E.c.freeze,"F6");
-  toggle("100% drop rate","Enemies drop an item every time, if they have one to drop",&E.c.drops);
+  for (auto id:{"oneshot","unseen","freeze","drops"}) toggle(id);
   head("Clear the area"); note("Kills ordinary base game enemies within 60 metres. Bosses, DLC enemies and friendly characters are left alone.");
-  ImGui::BeginDisabled(!E.info.loaded); if (ImGui::Button("Kill nearby enemies  (F9)",ImVec2(220,36))) doKill(); ImGui::EndDisabled();
+  ImGui::BeginDisabled(!E.info.loaded); if (keyButton("kill","Kill nearby enemies",220)) doKill(); ImGui::EndDisabled();
 }
 static void tabRunes() {
   bool on=E.info.loaded; ImGui::BeginDisabled(!on);
   head("Give runes"); ImGui::Dummy(ImVec2(0,0)); int amt[]={10000,100000,1000000,10000000}; const char* nm[]={"+10,000","+100,000","+1 million","+10 million"};
   for (int i=0;i<4;i++) { if(i) ImGui::SameLine(); if (ImGui::Button(nm[i],ImVec2(150,34))) E.addRunes(amt[i])?say(std::string(nm[i])+" runes"):say("Couldn't change runes",true); }
   ImGui::EndDisabled();
-  toggle("Keep runes when you die","Your runes stay with you instead of dropping on the ground",&E.c.keepRunes);
+  toggle("keeprunes");
   head("Rune multiplier"); note("Boosts every rune gain, including selling and picking up dropped runes.");
   int ms[]={1,2,5,10,50}; const char* mn[]={"Off","2x","5x","10x","50x"};
   for (int i=0;i<5;i++) { if(i) ImGui::SameLine(); ImGui::RadioButton(mn[i],&E.c.runeMult,ms[i]); }
@@ -193,15 +197,15 @@ static void tabRunes() {
   ImGui::EndDisabled();
 }
 static void tabMove() {
-  toggle("Change speed","Speeds up or slows down your character",&E.c.speedOn,"F5");
+  toggle("speed");
   ImGui::SetNextItemWidth(-1); ImGui::SliderFloat("##sp",&E.c.speed,0.25f,5.f,"%.2fx",ImGuiSliderFlags_AlwaysClamp);
-  toggle("No gravity","Float in place. Hold Page Up or Page Down to rise and sink.",&E.c.noGravity);
-  toggle("Walk through walls","Turns gravity off too. Land close above solid ground. A long drop puts you back where you took off.",&E.c.noClip,"F11");
+  toggle("nogravity");
+  toggle("noclip");
   ImGui::BeginDisabled(!E.info.loaded);
   if (ImGui::Button("Up",ImVec2(100,34))) E.nudgeY(3); ImGui::SameLine(); if (ImGui::Button("Down",ImVec2(100,34))) E.nudgeY(-3);
   head("Teleport"); note("Save a spot and jump back to it. Works nearby only. Get off Torrent first.");
-  if (ImGui::Button("Save spot  (F7)",ImVec2(150,34))) doSave(); ImGui::SameLine();
-  ImGui::BeginDisabled(!E.canLoadPos()); if (ImGui::Button("Teleport back  (F8)",ImVec2(170,34))) doLoad(); ImGui::EndDisabled(); ImGui::EndDisabled();
+  if (keyButton("savespot","Save spot",160)) doSave(); ImGui::SameLine();
+  ImGui::BeginDisabled(!E.canLoadPos()); if (keyButton("loadspot","Teleport back",180)) doLoad(); ImGui::EndDisabled(); ImGui::EndDisabled();
 }
 // ---- items ----
 static bool has(const char* s, const char* q) { // ignores case; treats e and é alike; every word must match
@@ -248,7 +252,8 @@ static void tabItems() {
       else if (mq>1) { ImGui::SetNextItemWidth(220); ImGui::SliderInt("Amount",&qty,1,mq,"%d",ImGuiSliderFlags_AlwaysClamp); ImGui::SameLine(); if (ImGui::Button("Max")) qty=mq; }
       else note(t.cat==14?"Story items can skip or break quests. Only take what you need.":"You'll get one of these.");
     } else note("Attach to the game to choose level and amount.");
-    ImGui::BeginDisabled(!E.canGive()||!base); if ((ImGui::Button("Give item",ImVec2(150,36)) || (quick&&E.canGive()&&base)) && guard()) { bool ok=spirit?E.give(id+level,0,1):E.give(id,level,qty); if (!ok) say("That item isn't in your game",true); } ImGui::EndDisabled(); ImGui::SameLine(); }
+    ImGui::BeginDisabled(!E.canGive()||!base); if ((ImGui::Button("Give item",ImVec2(150,36)) || (quick&&E.canGive()&&base)) && guard()) { bool ok=spirit?E.give(id+level,0,1):E.give(id,level,qty); if (!ok) say("That item isn't in your game",true); } ImGui::EndDisabled(); ImGui::SameLine();
+    { const int lv=t.cat==0||spirit?level:0; int at=-1; for (int i=0;i<(int)pinItems.size();i++) if (pinItems[i].id==id&&pinItems[i].level==lv) at=i; ImGui::PushID("pin"); if (ImGui::Button(at>=0?"Unpin":"Pin",ImVec2(74,36))) { if (at>=0) { pinItems.erase(pinItems.begin()+at); say("Removed from Favorites"); } else { pinItems.push_back({id,lv,qty}); say("Added to Favorites"); } saveSettings(); } ImGui::PopID(); } ImGui::SameLine(); }
   if (cat>=0 && !*q && cat!=14) { char b[64]; snprintf(b,64,"Give all %d",(int)list.size()); ImGui::BeginDisabled(!E.canGive()||list.empty()||list.size()>200); if (ImGui::Button(b,ImVec2(150,36))) ImGui::OpenPopup("Give everything here?"); ImGui::EndDisabled();
     if (list.size()>200 && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) ImGui::SetTooltip("Too many at once. 200 is the limit."); ImGui::SameLine(); }
   if (ImGui::BeginPopupModal("Give everything here?",nullptr,ImGuiWindowFlags_AlwaysAutoResize|ImGuiWindowFlags_NoMove)) { ImGui::Text("One of each: %d items from %s.\nYour save gets backed up first.",(int)list.size(),cat>=0?kCats[cat]:""); 
@@ -259,7 +264,7 @@ static void tabItems() {
 }
 
 // ---- packs ----
-struct PackItem { const char* name; int qty, level; };
+struct PackItem { const char* name; int qty, level, aff=0; };
 struct Pack { const char *name, *desc; uint8_t dlc; std::vector<PackItem> items; };
 static std::vector<Pack> makePacks() {
   auto set=[](const char* fmt, int a, int b, int q, std::vector<PackItem> more={}) { static std::vector<std::string*> keep; std::vector<PackItem> v; for (int i=a;i<=b;i++) { char t[64]; snprintf(t,64,fmt,i); keep.push_back(new std::string(t)); v.push_back({keep.back()->c_str(),q,0}); } for (auto& m:more) v.push_back(m); return v; };
@@ -287,7 +292,7 @@ static bool givePack(const Pack& p) {
   return E.giveLeveled(g,[&](uint32_t id){ for (auto& i:p.items) if (i.level && itemId(i.name)==id) return i.level; return 0; });
 }
 static void tabPacks() {
-  static auto packs=makePacks(); ImGui::Checkbox("Show DLC packs",&gDlc); ImGui::SameLine(); ImGui::TextColored(DIM,"Only turn on DLC you own"); ImGui::BeginChild("pk");
+  static auto packs=makePacks(); ImGui::BeginChild("pk");
   float half=(ImGui::GetContentRegionAvail().x-10)/2; int n=0;
   for (auto& p:packs) { if (p.dlc && !gDlc) continue; if (n++%2) ImGui::SameLine(0,10); ImGui::PushID(p.name); ImGui::PushStyleColor(ImGuiCol_ChildBg,ImVec4(0,0,0,.28f)); ImGui::BeginChild("c",ImVec2(half,132),ImGuiChildFlags_Borders,ImGuiWindowFlags_NoScrollbar|ImGuiWindowFlags_NoScrollWithMouse);
     ImGui::PushFont(title); ImGui::TextColored(GOLD,"%s",p.name); ImGui::PopFont(); note(p.desc); ImGui::SetCursorPosY(90); ImGui::BeginDisabled(!E.canGive()); if (ImGui::Button("Give",ImVec2(90,30)) && guard()) if (!givePack(p)) say("Couldn't give that pack",true); ImGui::EndDisabled(); ImGui::EndChild(); ImGui::PopStyleColor(); ImGui::PopID(); }
@@ -310,18 +315,7 @@ static const Grace* nearest(const Boss& b) {
     float dy=p.area<60?q.y-p.y:0, d=(q.x-p.x)*(q.x-p.x)+(q.z-p.z)*(q.z-p.z)+dy*dy; if (d<bd) { bd=d; best=&g; } }
   return best;
 }
-static void tabWarp() {
-  static char q[64]=""; static int cat=0, sel=-1; ImGui::SetNextItemWidth(330); ImGui::InputTextWithHint("##w","Search every place...",q,sizeof q); ImGui::SameLine(); ImGui::Checkbox("Erdtree DLC",&gDlc);
-  float h=ImGui::GetContentRegionAvail().y-112; ImGui::BeginChild("wc",ImVec2(205,h)); for (int i=0;i<(int)IM_ARRAYSIZE(kGraceCats);i++) if (ImGui::Selectable(kGraceCats[i],!*q&&cat==i)) { cat=i; q[0]=0; } ImGui::EndChild(); ImGui::SameLine();
-  static std::vector<int> list; static std::string lq="?"; static int lc=-1; static bool ld=false; bool fresh=lq!=q||lc!=cat||ld!=gDlc;
-  if (fresh) { lq=q; lc=cat; ld=gDlc; list.clear(); bool keep=false; for (int i=0;i<(int)IM_ARRAYSIZE(kGraces);i++) { auto& g=kGraces[i]; if ((g.dlc&&!gDlc)||(*q?!(has(g.name,q)||has(g.region,q)):g.cat!=cat)) continue; list.push_back(i); keep|=i==sel; } if (!keep) sel=-1; }
-  ImGui::PushStyleColor(ImGuiCol_ChildBg,ImVec4(0,0,0,.28f)); ImGui::BeginChild("wl",ImVec2(0,h),ImGuiChildFlags_Borders); if (fresh) ImGui::SetScrollY(0); int go=-1;
-  ImGuiListClipper c; c.Begin((int)list.size()); while (c.Step()) for (int k=c.DisplayStart;k<c.DisplayEnd;k++) { int i=list[k]; ImGui::PushID(i); if (ImGui::Selectable("##g",sel==i,ImGuiSelectableFlags_AllowDoubleClick)) { sel=i; if (ImGui::IsMouseDoubleClicked(0)) go=i; }
-    ImGui::SameLine(22); ImGui::TextUnformatted(kGraces[i].name); const char* t=kGraces[i].region; ImGui::SameLine(ImGui::GetContentRegionMax().x-ImGui::CalcTextSize(t).x-8); ImGui::TextColored(DIM,"%s",t); ImGui::PopID(); }
-  if (list.empty()) ImGui::TextColored(DIM,"Nothing matches."); ImGui::EndChild(); ImGui::PopStyleColor();
-  head(sel<0?"Pick a place":kGraces[sel].name); ImGui::BeginDisabled(!E.canWarp()); if ((ImGui::Button("Warp there",ImVec2(150,36))&&sel>=0)) go=sel; ImGui::SameLine(); if (ImGui::Button("Roundtable Hold",ImVec2(160,36))) for (int i=0;i<(int)IM_ARRAYSIZE(kGraces);i++) if (kGraces[i].id==11102950) go=i; ImGui::EndDisabled(); if (go>=0) warpTo(kGraces[go]);
-  ImGui::SameLine(); ImGui::BeginGroup(); note(sel>=0&&kGraces[sel].cat==0?"This is the boss's own room. If the boss is still alive the fight may glitch, so use the Bosses tab instead.":"Works even for places you haven't found. Skipping ahead can jump past story steps."); ImGui::EndGroup();
-}
+#include "worldmap.h"
 
 // ---- bosses ----
 static bool setBoss(const Boss& b, bool dead) { std::vector<FlagSet> f; for (int i=0;i<b.count;i++) { auto& x=kBossFlags[b.first+i]; f.push_back({x.id, x.kind==1 || (x.kind==0 && dead)}); } return E.getFlag(kBossFlags[b.first].id)==dead ? true : E.setFlags(f)==0 && E.getFlag(kBossFlags[b.first].id)==dead; }
@@ -339,7 +333,8 @@ static void tabBosses() {
   head(b.name); ImGui::BeginDisabled(!E.canWarp()||!near_);
   if (ImGui::Button(dead[sel]?"Fight again":"Go fight",ImVec2(150,36))) { if (!dead[sel]) warpTo(*near_); else if (guard()) { if (setBoss(b,false)) { at=0; if (E.warp(near_->id)) say(std::string(b.name)+" is back. Warping to "+near_->name); else say("Boss is back. Rest or warp to load it."); } else say("Couldn't bring that boss back",true); } }
   ImGui::EndDisabled(); ImGui::SameLine(); ImGui::BeginDisabled(!E.info.loaded||dead[sel]); if (ImGui::Button("Mark as beaten",ImVec2(150,36)) && guard()) { setBoss(b,true)?say("Marked as beaten. Rest or warp to update the world."):say("Couldn't change that boss",true); at=0; } ImGui::EndDisabled();
-  ImGui::SameLine(); ImGui::BeginGroup(); if (near_) ImGui::Text("Nearest grace: %s",near_->name); else ImGui::TextColored(DIM,"No grace nearby."); ImGui::TextColored(DIM,"%s",dead[sel]?"Brings the boss back and takes you close.":"Takes you to the closest grace. Marking gives no runes or loot."); ImGui::EndGroup();
+  { auto it=std::find(rushList.begin(),rushList.end(),sel); const bool in=it!=rushList.end(); ImGui::SameLine(); if (ImGui::Button(in?"Remove from rush":"Add to rush",ImVec2(150,36))) { if (in) rushList.erase(it); else rushList.push_back(sel); saveSettings(); say(in?"Removed from your boss rush":"Added to your boss rush"); } }
+  ImGui::SameLine(); ImGui::BeginGroup(); if (near_) ImGui::Text("Near %s",near_->name); else ImGui::TextColored(DIM,"No grace nearby."); ImGui::TextColored(DIM,"%s",dead[sel]?"Fighting again brings it back.":"Marking gives no loot."); ImGui::EndGroup();
 }
 
 // ---- world ----
@@ -352,8 +347,7 @@ static void unlockRow(const char* name, const char* desc, const uint32_t* a, siz
 }
 #define SETS(x) kAll##x, IM_ARRAYSIZE(kAll##x), kAll##x##Dlc, IM_ARRAYSIZE(kAll##x##Dlc)
 static void tabWorld() {
-  toggle("Show every grace on the map","Fast travel anywhere from the map while this is on. Nothing is saved.",&E.c.showGraces);
-  toggle("Show the whole map","Reveals the map while this is on. Nothing is saved.",&E.c.showMap);
+  toggle("graces"); toggle("map");
   head("Unlock for good"); ImGui::Checkbox("Include Erdtree DLC (only if you own it)",&gDlc); ImGui::Dummy(ImVec2(0,2));
   unlockRow("All graces","Every Site of Grace, ready for fast travel",SETS(Graces)); unlockRow("All maps","Every map fragment, underground too",SETS(Maps)); unlockRow("All cookbooks","Every crafting recipe",SETS(Cookbooks));
   unlockRow("All whetblades","Every weapon affinity at the smithing table",SETS(Whetblades)); unlockRow("All summoning pools","Every Martyr Effigy",SETS(SummoningPools)); unlockRow("All colosseums","Opens the three arenas",SETS(Colosseums));
@@ -373,14 +367,15 @@ static void tabMenus() {
   ImGui::EndDisabled(); ImGui::EndChild();
 }
 
+#include "extras.h"
+
 static void tabSetup() {
   head("Start the game"); ImGui::PushTextWrapPos(0); ImGui::TextColored(DIM,"Backs up your save, then starts Elden Ring without anti-cheat. Steam has to be open. In the game's network settings, choose to play offline."); ImGui::PopTextWrapPos();
   if (ImGui::Button("Launch offline",ImVec2(160,38))) launch(); ImGui::SameLine();
   if (ImGui::Button("Back up save now",ImVec2(170,38))) backup()?say("Save backed up"):say("No save found to back up",true);
   ImGui::SameLine(); if (ImGui::Button("Open backups",ImVec2(140,38))) { wchar_t a[MAX_PATH]; if (GetEnvironmentVariableW(L"APPDATA",a,MAX_PATH)) { fs::path d=fs::path(a)/L"EldenRing_Backups"; std::error_code ec; fs::create_directories(d,ec); ShellExecuteW(W,L"open",d.c_str(),nullptr,nullptr,SW_SHOW); } }
-  head("Hotkeys"); const char* k[][2]={{"Insert","Show / hide menu"},{"F1","God mode"},{"F2","Infinite stamina"},{"F3","Infinite FP"},{"F4","One-hit kills"},{"F5","Speed"},{"F6","Freeze enemies"},{"F7","Save spot"},{"F8","Teleport back"},{"F9","Kill nearby enemies"},{"F10","Heal now"},{"F11","Walk through walls"},{"PgUp / Dn","Fly up / down"}};
-  if (ImGui::BeginTable("hk",2)) { for (auto& r:k) { ImGui::TableNextColumn(); ImGui::TextColored(GOLD,"%s",r[0]); ImGui::SameLine(95); ImGui::TextUnformatted(r[1]); } ImGui::EndTable(); }
-  head("Can't see the menu in game?"); ImGui::PushTextWrapPos(0); ImGui::TextColored(DIM,"Set the game to Borderless Windowed in its graphics settings."); ImGui::PopTextWrapPos();
+  note("Can't see this menu in game? Set the game to Borderless Windowed in its graphics settings.");
+  keyList();
 }
 
 // Original ornament: gilded frame, corner flourishes and drifting embers.
@@ -404,9 +399,9 @@ static void draw(int& tab) {
   ImGui::Begin("m",nullptr,ImGuiWindowFlags_NoDecoration|ImGuiWindowFlags_NoMove|ImGuiWindowFlags_NoSavedSettings);
   decor(); giveNews();
   ImGui::BeginChild("side",ImVec2(200,0),ImGuiChildFlags_AlwaysUseWindowPadding,ImGuiWindowFlags_NoScrollbar|ImGuiWindowFlags_NoScrollWithMouse);
-  { ImVec2 o=ImGui::GetWindowPos(); crest(o.x+100,o.y+46); } ImGui::Dummy(ImVec2(0,38)); centered(big,"Tarnished"); centered(title,"Grand Armory"); ImGui::Dummy(ImVec2(0,8));
-  const char* t[]={"     Player","     Combat","     Items","     Packs","     Warp","     Bosses","     World","     Menus","     Runes & Stats","     Movement","     Setup"};
-  for (int i=0;i<11;i++) { ImGui::PushStyleColor(ImGuiCol_Text,tab==i?GOLD:ImGui::GetStyleColorVec4(ImGuiCol_Text)); ImGui::PushFont(title); if (ImGui::Selectable(t[i],tab==i,0,ImVec2(0,29))) tab=i; if (tab==i) { ImVec2 m=ImGui::GetItemRectMin(), n=ImGui::GetItemRectMax(); gem(ImGui::GetWindowDrawList(),m.x+10,(m.y+n.y)/2,4,gold(1)); } ImGui::PopFont(); ImGui::PopStyleColor(); }
+  { ImVec2 o=ImGui::GetWindowPos(); crest(o.x+100,o.y+46); } ImGui::Dummy(ImVec2(0,38)); centered(big,"Tarnished"); centered(title,"Grand Armory"); ImGui::Dummy(ImVec2(0,2));
+  const char* t[]={"     Favorites","     Player","     Combat","     Items","     Builds & Packs","     Map","     Bosses","     World","     Menus","     Runes & Stats","     Movement","     Saves","     Setup"};
+  for (int i=0;i<13;i++) { ImGui::PushStyleColor(ImGuiCol_Text,tab==i?GOLD:ImGui::GetStyleColorVec4(ImGuiCol_Text)); ImGui::PushFont(title); if (ImGui::Selectable(t[i],tab==i,0,ImVec2(0,25))) tab=i; if (tab==i) { ImVec2 m=ImGui::GetItemRectMin(), n=ImGui::GetItemRectMax(); gem(ImGui::GetWindowDrawList(),m.x+10,(m.y+n.y)/2,4,gold(1)); } ImGui::PopFont(); ImGui::PopStyleColor(); }
   auto& I=E.info; ImGui::SetCursorPosY(WH-196.f);
   if (I.loaded) { ImGui::Text("Level %d",I.level); ImGui::TextColored(DIM,"%d runes",I.runes); bar("HP",I.hp,I.maxHp,ImVec4(.55f,.18f,.16f,1)); bar("FP",I.fp,I.maxFp,ImVec4(.20f,.32f,.55f,1)); bar("ST",I.st,I.maxSt,ImVec4(.26f,.43f,.22f,1)); }
   ImGui::EndChild(); ImGui::SameLine(0,0);
@@ -423,7 +418,8 @@ static void draw(int& tab) {
   ImGui::AlignTextToFramePadding(); ImGui::TextColored(c,"%s",s.c_str());
   ImGui::SameLine(ImGui::GetWindowWidth()-136); if (ImGui::Button("Hide")) toggleShow(); ImGui::SameLine(); if (ImGui::Button("Quit")) quit=true;
   ImGui::Separator(); ImGui::BeginChild("body");
-  void(*f[])()={tabPlayer,tabCombat,tabItems,tabPacks,tabWarp,tabBosses,tabWorld,tabMenus,tabRunes,tabMove,tabSetup}; f[tab](); ImGui::EndChild(); ImGui::EndChild();
+  if (tab!=12) asking=nullptr;
+  void(*f[])()={tabFav,tabPlayer,tabCombat,tabItems,tabPacks2,tabMap,tabBosses2,tabWorld2,tabMenus,tabRunes,tabMove,tabSaves,tabSetup}; f[tab](); ImGui::EndChild(); ImGui::EndChild();
   // drag the window from any empty space
   static bool drag=false; static POINT g; if (ImGui::IsMouseClicked(0) && !ImGui::IsAnyItemHovered() && !ImGui::IsPopupOpen("",ImGuiPopupFlags_AnyPopup)) { drag=true; GetCursorPos(&g); }
   if (!ImGui::IsMouseDown(0)) drag=false; else if (drag) { POINT p; GetCursorPos(&p); RECT r; GetWindowRect(W,&r); SetWindowPos(W,nullptr,r.left+p.x-g.x,r.top+p.y-g.y,0,0,SWP_NOSIZE|SWP_NOZORDER|SWP_NOACTIVATE); g=p; }
@@ -448,14 +444,16 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, LPWSTR cmd, int) {
   ImFontConfig fc; fc.FontDataOwnedByAtlas=false; fc.OversampleH=fc.OversampleV=2;
   io.Fonts->AddFontFromMemoryTTF((void*)f_garamond,sizeof f_garamond,20,&fc); big=io.Fonts->AddFontFromMemoryTTF((void*)f_cinzel,sizeof f_cinzel,27,&fc); title=io.Fonts->AddFontFromMemoryTTF((void*)f_cinzel,sizeof f_cinzel,17,&fc);
   ImGui_ImplWin32_InitForOpenGL(W); ImGui_ImplOpenGL3_Init();
-  ShowWindow(W,SW_SHOW); SetForegroundWindow(W); int tab=10; if (cmd && *cmd) tab=std::clamp(_wtoi(cmd),0,10);
+  ShowWindow(W,SW_SHOW); SetForegroundWindow(W); loadSettings(); int tab=12; if (cmd && *cmd) tab=std::clamp(_wtoi(cmd),0,12);
   while (!quit) {
     MSG m; while (PeekMessageW(&m,nullptr,0,0,PM_REMOVE)) { TranslateMessage(&m); DispatchMessageW(&m); if (m.message==WM_QUIT) quit=true; }
-    E.tick(); hotkeys();
+    E.tick(); hotkeys(); rushTick(); if (!shown) setHud(rushOn());
     if (shown) { ImGui_ImplOpenGL3_NewFrame(); ImGui_ImplWin32_NewFrame(); ImGui::NewFrame(); draw(tab); ImGui::Render();
-      glViewport(0,0,WW,WH); glClear(GL_COLOR_BUFFER_BIT); ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData()); SwapBuffers(dc); }
+      glViewport(0,0,winW,winH); glClear(GL_COLOR_BUFFER_BIT); ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData()); SwapBuffers(dc); }
+    else if (hud) { static DWORD t=0; if (GetTickCount()-t>=50) { t=GetTickCount(); giveNews(); ImGui_ImplOpenGL3_NewFrame(); ImGui_ImplWin32_NewFrame(); ImGui::NewFrame(); ImGui::SetNextWindowPos(ImVec2(0,0)); ImGui::SetNextWindowSize(ImVec2((float)winW,(float)winH)); ImGui::Begin("hud",nullptr,ImGuiWindowFlags_NoDecoration|ImGuiWindowFlags_NoInputs|ImGuiWindowFlags_NoSavedSettings); rushHud(); ImGui::End(); ImGui::Render();
+      glViewport(0,0,winW,winH); glClear(GL_COLOR_BUFFER_BIT); ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData()); SwapBuffers(dc); } }
     Sleep(!shown || GetForegroundWindow()!=W ? 25 : 12);   // ease off while you are playing
   }
-  E.detach();   // switch every cheat off in the game before leaving
+  rushStop(); E.detach();   // switch every cheat off in the game before leaving
   ImGui_ImplOpenGL3_Shutdown(); ImGui_ImplWin32_Shutdown(); ImGui::DestroyContext(); return 0;
 }

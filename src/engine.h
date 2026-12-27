@@ -34,10 +34,10 @@ enum State { NoGame, AntiCheat, NoAccess, BadVersion, Attached };
 
 struct Cheats {
   bool god=false, noDead=false, stamina=false, fp=false, items=false, arrows=false, torrent=false;
-  bool oneShot=false, freeze=false, noGravity=false, speedOn=false, noClip=false, showGraces=false, showMap=false, autoHeal=false, keepRunes=false, drops=false;
-  float speed=1.5f; int runeMult=1;
+  bool oneShot=false, freeze=false, noGravity=false, speedOn=false, noClip=false, showGraces=false, showMap=false, autoHeal=false, keepRunes=false, drops=false, unseen=false, stopClock=false;
+  float speed=1.5f; int runeMult=1, weather=-1;   // weather: -1 leaves it to the game
 };
-struct Info { bool loaded=false; int hp=0,maxHp=0,fp=0,maxFp=0,st=0,maxSt=0,runes=0,level=0,stats[8]={},scadu=0,ash=0,ng=0,deaths=0; bool runeArc=false; float x=0,y=0,z=0; uint32_t map=0; };
+struct Info { bool loaded=false; int hp=0,maxHp=0,fp=0,maxFp=0,st=0,maxSt=0,runes=0,level=0,stats[8]={},scadu=0,ash=0,ng=0,deaths=0; bool runeArc=false; float x=0,y=0,z=0; uint32_t map=0; int hour=-1,minute=0,weather=-1; };
 
 struct FlagSet { uint32_t id; bool on; };
 enum ScanState { NotScanned, Scanning, Found, Missing };
@@ -67,7 +67,7 @@ public:
     dropGive();
     if (h) { Cheats keep = c; c = Cheats(); c.runeMult = 1; closing = true; if (!exited()) apply(); closing = false; calmUntil = 0; c = keep; CloseHandle(h); }
     if (scanJob.valid()) scanJob.wait();
-    scanJob = {}; menuState = NotScanned; dispatch = 0; warpOk = false; blocks.clear(); bossAt.clear(); graceAt.clear();
+    scanJob = {}; menuState = NotScanned; dispatch = 0; warpOk = false; blocks.clear(); bossAt.clear(); graceAt.clear(); conv.clear(); land.clear(); timeSlot=weatherSlot=0; hideOk=false; clockWas=1; weatherAt=0;
     itemsReady = false; itemsWhy = "Load your character first."; rowsById.clear(); lastTry = 0; dropRows.clear(); dropsOn = false; dropTry = 0;
     h = nullptr; pid = 0; info = Info(); hasPos = false; lastPgd = 0; prev = Cheats();
   }
@@ -168,9 +168,37 @@ public:
   }
 
   // Finds the closest grace to a boss from the game's own coordinates. -1 if unknown.
-  struct Spot { int area=-1, block=0; float x=0, y=0, z=0; };
+  struct Spot { int area=-1, block=0; float x=0, y=0, z=0; uint32_t flag=0; int gx=0, gz=0; };   // x,z count from the corner of the whole map in the open world
   const Spot* bossSpot(uint32_t id) const { auto i=bossAt.find(id); return i==bossAt.end()?nullptr:&i->second; }
-  const Spot* graceSpot(uint32_t id) const { auto i=graceAt.find(id); return i==graceAt.end()?nullptr:&i->second; }
+  const Spot* graceSpot(uint32_t id) const { auto i=graceAt.find(id); if (i==graceAt.end()) i=graceAt.find(id+1000); return i==graceAt.end()?nullptr:&i->second; }
+
+  // Where something sits on the world map: layer 0 is the surface, 1 underground, 2 the DLC. Dungeons have their
+  // own coordinates, and the game keeps a table of where each one belongs on the surface.
+  struct MapPos { int layer=-1; float x=0, y=0, z=0; };
+  MapPos place(int area, int gx, int gz, float x, float y, float z) const {
+    MapPos m; int layer = area==12 ? 1 : -1;
+    for (int hop=0; hop<4; hop++) {
+      if (area==60||area==61) { m.layer = layer>=0?layer:area==61?2:0; m.x=gx*256.f+x; m.y=y; m.z=gz*256.f+z; return m; }
+      const Conv* best=nullptr; int score=0;
+      for (auto& c : conv) { if (c.sa!=area) continue; int k=1+(c.sx==gx?4:0)+(c.sx==gx&&c.sz==gz?2:0)+(c.main?1:0); if (k>score) { score=k; best=&c; } }
+      if (!best) break;
+      x+=best->d[0]-best->s[0]; y+=best->d[1]-best->s[1]; z+=best->d[2]-best->s[2]; area=best->da; gx=best->dx; gz=best->dz;
+    }
+    return m;
+  }
+  MapPos place(const Spot& s) const { return s.area<0 ? MapPos() : place(s.area,s.gx,s.gz,s.x-(s.area==60||s.area==61?s.gx*256.f:0),s.y,s.z-(s.area==60||s.area==61?s.gz*256.f:0)); }
+  MapPos you() const { return info.loaded ? place(info.map>>24,info.map>>16&0xFF,info.map>>8&0xFF,info.x,info.y,info.z) : MapPos(); }
+  std::vector<MapPos> land;                // every known place, for drawing the shape of the world
+
+  // ---- time and weather ----
+  bool canTime() const { return timeSlot && info.loaded && info.hour>=0; }
+  bool canWeather() const { return weatherSlot && info.loaded; }
+  bool canHide() const { return hideOk; }
+  bool scanned() const { return menuState==Found || menuState==Missing; }
+  bool setTime(int hour, int minute) {     // the same request an event script makes
+    uintptr_t t = canTime() ? ptr(timeSlot) : 0; uint32_t v3[3] = {(uint32_t)std::clamp(hour,0,23),(uint32_t)std::clamp(minute,0,59),0};
+    return t && wr(t+0x28,v3);
+  }
 
   // Does this exact item (including affinity and ash level) exist in the running game?
   const Limits* limits(uint32_t id) const { auto i = rowsById.find(id); return i == rowsById.end() ? nullptr : &i->second; }
@@ -208,7 +236,10 @@ private:
     void r9zero() { put({0x45,0x31,0xC9}); }
     void call(uint64_t f) { put({0x48,0xB8}); q(f); put({0xFF,0xD0,0x31,0xC0,0x48,0x83,0xC4,0x28,0xC3}); }
   };
-  std::unordered_map<uint32_t,uintptr_t> blocks; std::unordered_map<uint32_t,Spot> bossAt, graceAt; bool warpOk = false; uintptr_t dispatch = 0; std::future<uintptr_t> scanJob;
+  std::unordered_map<uint32_t,uintptr_t> blocks; std::unordered_map<uint32_t,Spot> bossAt, graceAt; bool warpOk = false; uintptr_t dispatch = 0;
+  struct Found_ { uintptr_t menus=0, time=0, weather=0, hide=0, silence=0; }; std::future<Found_> scanJob;
+  uintptr_t timeSlot=0, weatherSlot=0; bool hideOk=false; float clockWas=1; DWORD weatherAt=0;
+  struct Conv { int sa,sx,sz,da,dx,dz; float s[3],d[3]; bool main; }; std::vector<Conv> conv;
 
   static uint8_t bitOf(uint32_t id) { return (uint8_t)(1 << (7 - id%1000%8)); }
   uintptr_t flagAddr(uint32_t id) {
@@ -242,17 +273,39 @@ private:
     inFlight = items; giveAt = GetTickCount(); return true;
   }
 
-  // Looks through the game's code once, on another thread, for the menu function. Must match exactly one place.
-  static uintptr_t findMenus(HANDLE p, uintptr_t base) {
-    auto get=[&](uintptr_t a, void* o, size_t n){ SIZE_T g=0; return ReadProcessMemory(p,(void*)a,o,n,&g) && g==n; };
-    IMAGE_DOS_HEADER dh; IMAGE_NT_HEADERS64 nt; if (!get(base,&dh,sizeof dh) || !get(base+dh.e_lfanew,&nt,sizeof nt)) return 0;
-    std::vector<IMAGE_SECTION_HEADER> s(nt.FileHeader.NumberOfSections); if (!get(base+dh.e_lfanew+offsetof(IMAGE_NT_HEADERS64,OptionalHeader)+nt.FileHeader.SizeOfOptionalHeader,s.data(),s.size()*sizeof s[0])) return 0;
-    static const uint8_t pat[] = {0x48,0x8B,0xDA,0x4C,0x8B,0xF1,0x33,0xFF,0x89,0x7D}; uintptr_t found = 0; int hits = 0; std::vector<uint8_t> buf(1<<20);
-    for (auto& x : s) if (!memcmp(x.Name,".text",6)) for (size_t o=0; o<x.Misc.VirtualSize; o+=buf.size()-16) {
-      size_t n = std::min(buf.size(), (size_t)x.Misc.VirtualSize-o); if (!get(base+x.VirtualAddress+o,buf.data(),n)) continue;
-      const uint8_t* c = buf.data(), *z = c+n; while (c < z && (c = (const uint8_t*)memchr(c,0x48,z-c))) { if ((size_t)(z-c) < sizeof pat) break; if (!memcmp(c,pat,sizeof pat)) { uintptr_t a = base+x.VirtualAddress+o+(c-buf.data()); if (a != found) { found = a; hits++; } } c++; }
+  // Looks through the game's code once, on another thread. Every pattern must match exactly one place, and the
+  // offsets we rely on are part of the patterns, so a changed game just switches the feature off.
+  static Found_ findCode(HANDLE p, uintptr_t base) {
+    Found_ out; auto get=[&](uintptr_t a, void* o, size_t n){ SIZE_T g=0; return ReadProcessMemory(p,(void*)a,o,n,&g) && g==n; };
+    IMAGE_DOS_HEADER dh; IMAGE_NT_HEADERS64 nt; if (!get(base,&dh,sizeof dh) || !get(base+dh.e_lfanew,&nt,sizeof nt)) return out;
+    std::vector<IMAGE_SECTION_HEADER> s(nt.FileHeader.NumberOfSections); if (!get(base+dh.e_lfanew+offsetof(IMAGE_NT_HEADERS64,OptionalHeader)+nt.FileHeader.SizeOfOptionalHeader,s.data(),s.size()*sizeof s[0])) return out;
+    enum { Menu, TimeAt, TimeUse, WeatherAt, WeatherUse, Silence, Hide, N };
+    struct Pat { std::vector<int> b; int key; uint32_t k; std::vector<uintptr_t> hits; } P[N];   // -1 is "anything"; key is where four fixed bytes start
+    auto def=[&](int i, int key, std::vector<int> b){ P[i].b=b; P[i].key=key; uint8_t t[4]; for (int j=0;j<4;j++) t[j]=(uint8_t)b[key+j]; memcpy(&P[i].k,t,4); };
+    const int _=-1;
+    def(Menu,0,{0x48,0x8B,0xDA,0x4C,0x8B,0xF1,0x33,0xFF,0x89,0x7D});
+    def(TimeAt,7,{0x48,0x8B,0x0D,_,_,_,_,0x45,0x33,0xC0,0xF3,0x0F,0x10,0x4D,_,0xE8});
+    def(TimeUse,0,{0x83,0x7B,0x28,0x17,0x0F,0x87,_,_,_,_,0x83,0x7B,0x2C,0x3B,0x0F,0x87,_,_,_,_,0x83,0x7B,0x30,0x3B});
+    def(WeatherAt,7,{0x48,0x8B,0x0D,_,_,_,_,0xF3,0x0F,0x10,0x4D,_,0xE8});
+    def(WeatherUse,0,{0x44,0x38,0xB9,0x91,0,0,0,0x0F,0x84,_,_,_,_,0x66,0x44,0x39,0xA1,0x88,0,0,0});
+    def(Silence,6,{0x80,0x3D,_,_,_,_,0,0x74,0x05,0x0F,0xB6,0xC3,0xEB,0x02});
+    def(Hide,7,{0x0F,0xB6,0x05,_,_,_,_,0x88,0x87,0xA1,0,0,0});
+    const size_t over=32; std::vector<uint8_t> buf(1<<20);
+    for (auto& x : s) if (!memcmp(x.Name,".text",6)) for (size_t o=0; o<x.Misc.VirtualSize; o+=buf.size()-over) {
+      size_t n = std::min(buf.size(), (size_t)x.Misc.VirtualSize-o); if (n<over || !get(base+x.VirtualAddress+o,buf.data(),n)) continue;
+      const uint8_t* c = buf.data();
+      for (size_t i=0; i+4<=n; i++) { uint32_t w; memcpy(&w,c+i,4);
+        if (w!=P[0].k && w!=P[1].k && w!=P[2].k && w!=P[3].k && w!=P[4].k && w!=P[5].k && w!=P[6].k) continue;
+        for (auto& q : P) { if (w!=q.k || i<(size_t)q.key || i-q.key+q.b.size()>n) continue; const uint8_t* z=c+i-q.key; bool ok=true; for (size_t j=0;j<q.b.size()&&ok;j++) ok=q.b[j]<0||z[j]==q.b[j];
+          uintptr_t a=base+x.VirtualAddress+o+(z-c); if (ok && std::find(q.hits.begin(),q.hits.end(),a)==q.hits.end()) q.hits.push_back(a); } }
     }
-    if (hits != 1) return 0; found -= 0x47; return found%16 ? 0 : found;
+    auto one=[&](int i){ return P[i].hits.size()==1 ? P[i].hits[0] : 0; };
+    auto target=[&](uintptr_t a, int at, int len)->uintptr_t { int32_t d=0; return a && get(a+at,&d,4) ? a+len+d : 0; };   // address a rip-relative instruction points to
+    if (one(Menu) && (one(Menu)-0x47)%16==0) out.menus=one(Menu)-0x47;
+    if (one(TimeUse)) out.time=target(one(TimeAt),3,7);
+    if (one(WeatherUse) && one(TimeAt)) { uintptr_t best=0; for (auto a : P[WeatherAt].hits) if (a>one(TimeAt) && a<one(TimeAt)+0x200 && (!best||a<best)) best=a; out.weather=target(best,3,7); }   // the weather is updated right after the clock
+    out.silence=target(one(Silence),2,7); out.hide=target(one(Hide),3,7);
+    return out;
   }
 
   std::unordered_map<uint32_t,Limits> rowsById; DWORD lastTry = 0;
@@ -261,9 +314,10 @@ private:
   void startGive(std::vector<Give> g) { queue = std::move(g); giveDone = 0; giveTotal = queue.size(); giveState = Giving; }
 
   void prepareItems() {
-    if (info.loaded && menuState == NotScanned) { menuState = Scanning; HANDLE p = h; uintptr_t b = base; scanJob = std::async(std::launch::async,[p,b]{ return findMenus(p,b); });
+    if (info.loaded && menuState == NotScanned) { menuState = Scanning; HANDLE p = h; uintptr_t b = base; scanJob = std::async(std::launch::async,[p,b]{ return findCode(p,b); });
       uint8_t w[16]; warpOk = rd(base+v->warp,w) && w[0]==0xC3 && w[7]==0x57 && w[8]==0x48 && w[9]==0x83 && w[10]==0xEC && w[12]==0x48 && w[13]==0x8B && w[14]==0xFA && w[15]==0x44; }
-    if (menuState == Scanning && scanJob.wait_for(std::chrono::seconds(0)) == std::future_status::ready) { dispatch = scanJob.get(); menuState = dispatch ? Found : Missing; }
+    if (menuState == Scanning && scanJob.wait_for(std::chrono::seconds(0)) == std::future_status::ready) { Found_ f = scanJob.get(); dispatch = f.menus; menuState = dispatch ? Found : Missing;
+      timeSlot = f.time; weatherSlot = f.weather; const uintptr_t F = base+v->flags+1; hideOk = f.hide==F+8 && f.silence==F+9; }
     if (!info.loaded || itemsReady || (lastTry && GetTickCount()-lastTry < 1000)) return;
     lastTry = GetTickCount()|1;
     // The function we're about to rely on must look exactly as expected, or items stay locked.
@@ -280,16 +334,20 @@ private:
     std::vector<uintptr_t> e((z-a)/8); if (!block(a, e.data(), e.size()*8)) return false;
     static const struct { const wchar_t* n; uint32_t kind; } want[] = {{L"EquipParamWeapon",0},{L"EquipParamProtector",0x10000000},{L"EquipParamAccessory",0x20000000},{L"EquipParamGoods",0x40000000},{L"EquipParamGem",0x80000000}};
     std::unordered_map<uint32_t,Limits> out; int found = 0;
-    std::unordered_map<uint32_t,Spot> bs, gs;
+    std::unordered_map<uint32_t,Spot> bs, gs, pts; conv.clear();
     for (auto p : e) {
-      uint64_t len = 0; if (!rd(p+0x28,len) || len < 13 || len > 19) continue;   // only names as long as ours
-      wchar_t n[20] = {}; uintptr_t s = ptr(p+0x18); if (!s || !block(s, n, len*2)) continue;
+      uint64_t len = 0; if (!rd(p+0x28,len) || len < 13 || len > 23) continue;   // only names as long as ours
+      wchar_t n[24] = {}; uintptr_t s = ptr(p+0x18); if (!s || !block(s, n, len*2)) continue;
       if (!wcscmp(n,L"GameAreaParam")) readSpots(ptr(ptr(p+0x80)+0x80), true, bs);
       if (!wcscmp(n,L"BonfireWarpParam")) readSpots(ptr(ptr(p+0x80)+0x80), false, gs);
+      if (!wcscmp(n,L"WorldMapPointParam")) readPoints(ptr(ptr(p+0x80)+0x80), pts);
+      if (!wcscmp(n,L"WorldMapLegacyConvParam")) readConv(ptr(ptr(p+0x80)+0x80));
       for (auto& w : want) if (!wcscmp(n,w.n)) { if (!readTable(ptr(ptr(p+0x80)+0x80), w.kind, out)) return false; found++; }
     }
     if (found != 5) return false;
-    rowsById.swap(out); bossAt.swap(bs); graceAt.swap(gs); return true;
+    rowsById.swap(out); bossAt.swap(bs); graceAt.swap(gs);
+    land.clear(); for (auto* m : {&bossAt,&graceAt,&pts}) for (auto& k : *m) { MapPos q=place(k.second); if (q.layer>=0) land.push_back(q); }
+    return true;
   }
 
   // 100% drops. Each enemy drop is a weighted roll over up to 8 slots, and an empty slot means "nothing".
@@ -332,11 +390,33 @@ private:
     if (dropsStart()) dropsOn=true; else if (info.loaded) { c.drops=false; dropsFailed=true; }
   }
 
+  void pumpSky() {
+    uintptr_t t=timeSlot?ptr(timeSlot):0, w=weatherSlot?ptr(weatherSlot):0;
+    if (t && (c.stopClock || prev.stopClock)) { float m=0; if (rd(t+0x38,m) && std::isfinite(m)) { if (c.stopClock) { if (m!=0) { clockWas=m; wr(t+0x38,0.f); } } else if (m==0) wr(t+0x38,clockWas); } }
+    if (!w || !info.loaded) return;
+    // Same mailbox the event scripts use: what, for how long (below zero is forever), right away, then "please look".
+    auto ask=[&](int kind){ uint8_t busy=1; if (!rd(w+0x91,busy) || (busy && kind>=0)) return false; return wr(w+0x88,(int16_t)kind) && wr(w+0x8C,-1.f) && wr(w+0x90,(uint8_t)1) && wr(w+0x91,(uint8_t)1); };
+    if (c.weather<0) { if (prev.weather>=0) ask(-1); weatherAt=0; return; }
+    if (c.weather==info.weather && c.weather==prev.weather) return;
+    if (c.weather!=prev.weather || !weatherAt || GetTickCount()-weatherAt>3000) { if (ask(c.weather)) { weatherAt=GetTickCount(); if (!weatherAt) weatherAt=1; } }   // ask again if the game changed it back
+  }
+
   void readSpots(uintptr_t t, bool boss, std::unordered_map<uint32_t,Spot>& out) {
     uint16_t n=0; if (!t || !rd(t+0x0A,n)) return; struct Row { uint64_t id; int64_t off, pad; }; std::vector<Row> rows(n); if (!n || !block(t+0x40,rows.data(),n*sizeof(Row))) return;
-    for (auto& r : rows) { uint8_t d[0x58]; if (!rd(t+r.off,d)) continue; float p[3]; const uint8_t* m = d+(boss?BOSS_MAP:GRACE_MAP); memcpy(p,d+(boss?BOSS_POS:GRACE_POS),12); uint32_t id=(uint32_t)r.id; if (!boss) memcpy(&id,d+GRACE_ID,4);
-      Spot s; s.area=m[0]; s.block=m[1]; s.x=p[0]; s.y=p[1]; s.z=p[2]; if (s.area==60||s.area==61) { s.x+=m[1]*256.f; s.z+=m[2]*256.f; s.block=0; }
+    for (auto& r : rows) { uint8_t d[0x58]; if (!rd(t+r.off,d)) continue; float p[3]; const uint8_t* m = d+(boss?BOSS_MAP:GRACE_MAP); memcpy(p,d+(boss?BOSS_POS:GRACE_POS),12); uint32_t id=(uint32_t)r.id; if (!boss) { memcpy(&id,d+GRACE_ID,4); id+=1000; }   // the row names the grace itself; the place you arrive at is 1000 higher
+      Spot s; s.area=m[0]; s.block=s.gx=m[1]; s.gz=m[2]; if (!boss) memcpy(&s.flag,d+4,4); s.x=p[0]; s.y=p[1]; s.z=p[2]; if (s.area==60||s.area==61) { s.x+=m[1]*256.f; s.z+=m[2]*256.f; s.block=0; }
       if (std::isfinite(s.x)&&std::isfinite(s.z)) out[id]=s; }
+  }
+
+  void readPoints(uintptr_t t, std::unordered_map<uint32_t,Spot>& out) {   // every icon on the world map
+    uint16_t n=0; if (!t || !rd(t+0x0A,n) || !n) return; struct Row { uint64_t id; int64_t off, pad; }; std::vector<Row> rows(n); if (!block(t+0x40,rows.data(),n*sizeof(Row))) return;
+    for (auto& r : rows) { uint8_t d[0x30]; if (!rd(t+r.off,d)) continue; Spot s; float p[3]; s.area=d[0x20]; s.block=s.gx=d[0x21]; s.gz=d[0x22]; memcpy(p,d+0x24,12);
+      if (!std::isfinite(p[0])||!std::isfinite(p[2])||(!p[0]&&!p[2])) continue; const bool big=s.area==60||s.area==61; s.x=p[0]+(big?s.gx*256.f:0); s.y=p[1]; s.z=p[2]+(big?s.gz*256.f:0); out[(uint32_t)r.id]=s; }
+  }
+  void readConv(uintptr_t t) {
+    uint16_t n=0; if (!t || !rd(t+0x0A,n) || !n) return; struct Row { uint64_t id; int64_t off, pad; }; std::vector<Row> rows(n); if (!block(t+0x40,rows.data(),n*sizeof(Row))) return;
+    for (auto& r : rows) { uint8_t d[0x28]; if (!rd(t+r.off,d)) continue; Conv c{d[4],d[5],d[6],d[0x14],d[0x15],d[0x16],{},{},(d[0x24]&1)!=0}; memcpy(c.s,d+8,12); memcpy(c.d,d+0x18,12);
+      bool ok=c.sa!=c.da; for (float f:c.s) ok&=std::isfinite(f); for (float f:c.d) ok&=std::isfinite(f); if (ok) conv.push_back(c); }
   }
 
   bool readTable(uintptr_t t, uint32_t kind, std::unordered_map<uint32_t,Limits>& out) {
@@ -475,6 +555,9 @@ private:
     uint8_t arc=0; rd(pgd+0xFF,arc); info.runeArc=arc&1; rd(g+0x120,info.ng); rd(g+0x94,info.deaths);
     std::copy(s,s+8,info.stats); info.level=s[11]; info.runes=s[12]; info.scadu=b[0]; info.ash=b[1];
     info.x=q[0]; info.y=q[1]; info.z=q[2]; info.loaded=true;
+    uint64_t clock=0; int16_t sky=-1; uintptr_t t=timeSlot?ptr(timeSlot):0, sk=weatherSlot?ptr(weatherSlot):0;
+    if (t && rd(t+8,clock)) { int hr=clock>>34&0x1F, mi=clock>>39&0x3F; if (hr<24 && mi<60) { info.hour=hr; info.minute=mi; } }
+    if (sk && rd(sk+0x2A,sky)) info.weather=sky;
   }
 
   // Keeps a flag on while enabled; clears it once when switched off, otherwise leaves it alone.
@@ -485,7 +568,8 @@ private:
     uintptr_t F = base + v->flags + 1;
     flag(F+1, c.torrent, prev.torrent);  flag(F+2, c.oneShot, prev.oneShot);
     flag(F+3, c.items, prev.items);      flag(F+6, c.arrows, prev.arrows);
-    pumpDrops();
+    if (hideOk) { flag(F+8, c.unseen, prev.unseen); flag(F+9, c.unseen, prev.unseen); }   // the game's own "enemies can't see / hear the player" switches
+    pumpDrops(); pumpSky();
     flag(F+0xF, c.freeze, prev.freeze);  flag(F+0x11, c.fp, prev.fp);
     flag(base+v->mapView, c.showMap, prev.showMap); flag(base+v->mapView+1, c.showGraces, prev.showGraces);
     if (info.loaded) {

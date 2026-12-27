@@ -9,7 +9,7 @@ on:
     inputs:
       version:
         description: Version to publish
-        default: v1.0.0
+        default: v1.1.0
         required: true
 permissions:
   contents: write
@@ -33,7 +33,14 @@ jobs:
           VERSION: ${{ inputs.version || github.ref_name }}
         run: |
           cat > notes.md <<'N'
-          First public release.
+          **New in this version**
+
+          - **Map:** every Site of Grace on a map you can drag, zoom and search. Double-click one to go there.
+          - **Boss rush:** back-to-back bosses with a timer and healing in between.
+          - **Builds:** nine complete builds, stats and gear in one click.
+          - **Saves:** keep named copies of your save and swap between them.
+          - **Invisible to enemies, time of day and weather.**
+          - **Favorites and your own hotkeys,** controller buttons included.
 
           1. Download **TarnishedGrandArmory.zip** below and extract it.
           2. Open Steam, run `TarnishedGrandArmory.exe`, and press **Setup > Launch offline**.

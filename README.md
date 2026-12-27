@@ -2,23 +2,29 @@
 
 An offline, single-player cheat menu for Elden Ring on PC. It sits on top of the game as its own window.
 
-![Item packs](docs/packs.png)
+![The map, with every Site of Grace](docs/map.png)
+
+*Picture taken with test data. In your game, every pin sits where the game says it is.*
 
 > **Offline only.** It won't attach while Easy Anti-Cheat is running. Never take a cheated save online, because you can be banned.
 
 ## What it does
 
-- **Player and combat:** god mode, infinite stamina, FP, items and arrows, heal, one-hit kills, freeze enemies, kill nearby enemies, 100% drop rate
+- **Player and combat:** god mode, infinite stamina, FP, items and arrows, heal, one-hit kills, invisible to enemies, freeze enemies, kill nearby enemies, 100% drop rate
 - **Items:** about 2,500 items, with upgrade levels and affinities, plus ready-made packs
-- **Warp:** 418 places, including boss arenas, hidden areas and dungeons
+- **Builds:** nine complete builds. One click sets your stats and gives you the gear to equip
+- **Map:** 418 places on a map you can drag, zoom and search. Double-click a grace to go there
 - **Bosses:** 207 bosses. See who's beaten, fight one again, or mark one as beaten
-- **World:** unlock graces, maps, cookbooks, whetblades, summoning pools and colosseums
+- **Boss rush:** back-to-back bosses with a timer and healing in between. Use a ready-made run or your own list
+- **World:** unlock graces, maps, cookbooks, whetblades, summoning pools and colosseums. Change the time of day and the weather
 - **Menus:** open level up, shops, smithing and storage from anywhere
 - **Stats and movement:** runes, keep your runes when you die, stats, speed, no gravity, walk through walls, teleport
+- **Saves:** keep named copies of your save and swap between them
+- **Favorites and hotkeys:** pin what you use most, and pick your own keys or controller buttons
 
-| Warp | Bosses |
+| Builds | Boss rush |
 | --- | --- |
-| ![Warp](docs/warp.png) | ![Bosses](docs/bosses.png) |
+| ![Builds](docs/builds.png) | ![Boss rush](docs/rush.png) |
 
 ## Getting started
 
@@ -32,7 +38,7 @@ You need Windows, the Steam version of Elden Ring, and game version **1.12 to 1.
 
 ## Hotkeys
 
-They beep while the menu is hidden: high is on, low is off.
+These are the defaults. Change them in **Setup**, where Xbox-style controller buttons work too. They beep while the menu is hidden: high is on, low is off.
 
 | Key | Action | Key | Action |
 | --- | --- | --- | --- |
@@ -45,10 +51,12 @@ They beep while the menu is hidden: high is on, low is off.
 
 ## Good to know
 
-- **Some changes are permanent:** items, runes, stats, unlocks, boss changes and New Game+ level are saved to your character. Toggles only last while they're on.
-- **Backups:** your save is backed up before the first permanent change in each session, in `%AppData%\EldenRing_Backups`. To restore one, close the game and copy its contents over `%AppData%\EldenRing`. The save file holds all your characters, so restoring affects all of them.
+- **Some changes are permanent:** items, builds, runes, stats, unlocks, boss changes and New Game+ level are saved to your character. Toggles and the weather only last while they're on.
+- **Backups:** your save is backed up before the first permanent change in each session, in `%AppData%\EldenRing_Backups`. To restore one, close the game and load it from the **Saves** page. The save file holds all your characters, so restoring affects all of them.
 - **Story bosses** may not come back cleanly with "Fight again".
 - **Walk through walls:** land close above solid ground. If there's nothing below you, or a long drop, it puts you back where you took off. That only works within 250 metres, so further out make sure you can see the ground first. Falling out of the world kills you even in god mode.
+- **The map** is drawn by this tool from the positions in your own game, so it only appears once your character is loaded. It uses none of the game's artwork.
+- **Boss rush:** beaten bosses come back for the run, and what you beat stays beaten.
 - **DLC:** only turn on DLC options for DLC you own.
 - **New game patches** need an update here. On a version it doesn't know, the tool refuses to attach.
 - **Antivirus:** Windows Security has flagged this program. It isn't signed, and it edits another program's memory, which is also what some malware does. Don't turn your antivirus off for it. Every release is built from this source by GitHub Actions and comes with a checksum. If you're not comfortable with it, build it yourself or skip it.
