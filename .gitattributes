@@ -1,0 +1,7 @@
+* text=auto
+*.sh text eol=lf
+*.png binary
+src/imgui/* linguist-vendored
+src/fonts.h linguist-generated
+src/items.h linguist-generated
+src/world.h linguist-generated
