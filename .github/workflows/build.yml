@@ -1,0 +1,43 @@
+# Builds the exe from source on every push to main.
+# To publish a release: Actions > Build and release > Run workflow. Pushing a tag like v1.0.0 works too.
+name: Build and release
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Version to publish
+        default: v1.0.0
+        required: true
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install -y g++-mingw-w64-x86-64 zip
+      - run: ./build.sh
+      - name: Package
+        run: |
+          mkdir TarnishedGrandArmory
+          cp -r TarnishedGrandArmory.exe README.md LICENSE CREDITS.md licenses docs TarnishedGrandArmory/
+          zip -r TarnishedGrandArmory.zip TarnishedGrandArmory
+          sha256sum TarnishedGrandArmory.zip TarnishedGrandArmory.exe | tee SHA256.txt
+      - name: Publish release
+        if: github.event_name == 'workflow_dispatch' || github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ inputs.version || github.ref_name }}
+        run: |
+          cat > notes.md <<'N'
+          First public release.
+
+          1. Download **TarnishedGrandArmory.zip** below and extract it.
+          2. Open Steam, run `TarnishedGrandArmory.exe`, and press **Setup > Launch offline**.
+
+          Offline, single player only. Game versions 1.12 to 1.17.2. Windows Security may flag it: see "Good to know" in the README before you decide to run it.
+          N
+          gh release create "$VERSION" TarnishedGrandArmory.zip SHA256.txt --target "$GITHUB_SHA" --title "Tarnished Grand Armory $VERSION" --notes-file notes.md
